@@ -509,10 +509,44 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     }
     Some((
         kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
+        title_room(
+            reached,
+            std::env::var("VICTORY_CARD_ROOM_MB").ok().as_deref(),
+        ),
     ))
+}
+
+/// How much of the card's memory (`reached`: what the CPU reaches of it) title
+/// memory may take: all but `CARD_KEPT_FOR_HOST`, at least 1 GiB.
+/// `VICTORY_CARD_ROOM_MB=<MiB>` asks for that much instead (an experiment: more
+/// title memory on the card, less in RAM and less over the bus, but less room
+/// for the host's own textures, which then lose their largest levels sooner),
+/// still at least 1 GiB and leaving the host at least 2 GiB.
+fn title_room(reached: u64, asked: Option<&str>) -> u64 {
+    let default = reached
+        .saturating_sub(CARD_KEPT_FOR_HOST)
+        .max(CARD_FOR_TITLE_AT_LEAST);
+    let Some(spec) = asked else {
+        return default;
+    };
+    let Ok(mb) = spec.trim().parse::<u64>() else {
+        tracing::warn!(
+            spec,
+            "VICTORY_CARD_ROOM_MB: expected MiB; the default room kept"
+        );
+        return default;
+    };
+    let room = mb
+        .saturating_mul(1 << 20)
+        .min(reached.saturating_sub(2 << 30))
+        .max(CARD_FOR_TITLE_AT_LEAST);
+    tracing::info!(
+        asked_mb = mb,
+        room_mb = room >> 20,
+        default_mb = default >> 20,
+        "unified memory: room on the card for title memory (VICTORY_CARD_ROOM_MB)"
+    );
+    room
 }
 
 fn load() -> Option<Um> {
@@ -1798,4 +1832,43 @@ pub(crate) fn line() -> Option<String> {
         skipped >> 20,
         read >> 20
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_title_takes_what_the_host_leaves_of_the_card_by_default() {
+        // RX 9070 XT / RX 9060 XT 16 GB with resizable BAR: 4 GiB.
+        assert_eq!(title_room(16 * GIB, None), 4 * GIB);
+        // RX 9060 XT 8 GB: the least, 1 GiB.
+        assert_eq!(title_room(8 * GIB, None), GIB);
+        assert_eq!(title_room(24 * GIB, None), 12 * GIB);
+        // What it was before the switch, for every size.
+        for reached in [4, 8, 12, 13, 16, 20, 24].map(|n| n * GIB) {
+            assert_eq!(
+                title_room(reached, None),
+                reached
+                    .saturating_sub(CARD_KEPT_FOR_HOST)
+                    .max(CARD_FOR_TITLE_AT_LEAST)
+            );
+        }
+    }
+
+    #[test]
+    fn a_room_asked_for_keeps_the_host_two_gib_and_the_title_one() {
+        assert_eq!(title_room(16 * GIB, Some("6144")), 6 * GIB);
+        assert_eq!(title_room(16 * GIB, Some(" 8192 ")), 8 * GIB);
+        assert_eq!(title_room(16 * GIB, Some("16384")), 14 * GIB);
+        assert_eq!(title_room(16 * GIB, Some("99999999999999999")), 14 * GIB);
+        assert_eq!(title_room(8 * GIB, Some("2048")), 2 * GIB);
+        assert_eq!(title_room(16 * GIB, Some("0")), GIB);
+        assert_eq!(title_room(4 * GIB, Some("4096")), 2 * GIB);
+        // Not a number: the default.
+        assert_eq!(title_room(16 * GIB, Some("6G")), 4 * GIB);
+        assert_eq!(title_room(16 * GIB, Some("")), 4 * GIB);
+    }
 }
