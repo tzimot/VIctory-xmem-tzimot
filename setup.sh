@@ -70,9 +70,14 @@ source_of() {
 
 step_tools() {
   local missing=()
-  for t in git curl unzip tar xz python3 ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare; do
+  for t in git curl unzip tar xz python3 ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip cargo rustup make flex bison systemd-run unshare; do
     command -v "$t" >/dev/null || missing+=("$t")
   done
+  # vkd3d-proton's build takes widl under any of its three names (Debian and
+  # Ubuntu ship it as widl-stable, mingw-w64-tools as x86_64-w64-mingw32-widl).
+  if ! command -v widl >/dev/null && ! command -v widl-stable >/dev/null && ! command -v x86_64-w64-mingw32-widl >/dev/null; then
+    missing+=(widl)
+  fi
   if [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
