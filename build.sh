@@ -7,7 +7,9 @@ export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="${WINE_BIN:-wine}"
-export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-cpu=x86-64-v3 -Clink-arg=/winsysroot:$sdk"
+# Code for the processor this builds on (an i5-14400F: raptorlake), so the binary
+# is for this machine only; TARGET_CPU=x86-64-v3 for one that runs on any AVX2 CPU.
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-cpu=${TARGET_CPU:-native} -Clink-arg=/winsysroot:$sdk"
 export CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib
 export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc -Wno-unused-command-line-argument -fuse-ld=lld-link /winsysroot$sdk"
 export CXXFLAGS_x86_64_pc_windows_msvc="$CFLAGS_x86_64_pc_windows_msvc"
