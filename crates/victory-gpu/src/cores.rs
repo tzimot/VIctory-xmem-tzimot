@@ -137,6 +137,99 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
     sizes
 }
 
+/// The affinity mask of the processor sets `ids` of group 0: the bit of
+/// each one's logical processor (on Windows its index in the group, under
+/// Wine the Linux CPU number, the bit `sched_setaffinity` is given).
+fn mask_of_sets(ids: &[u32]) -> usize {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: as for `cpu_sets`.
+    unsafe {
+        GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0)
+    };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above.
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+            GetCurrentProcess(),
+            0,
+        )
+    };
+    let mut mask = 0usize;
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe {
+            &*(buffer
+                .as_ptr()
+                .cast::<u8>()
+                .add(at)
+                .cast::<SYSTEM_CPU_SET_INFORMATION>())
+        };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0
+            && ids.contains(&set.Id)
+            && u32::from(set.LogicalProcessorIndex) < usize::BITS
+        {
+            mask |= 1 << set.LogicalProcessorIndex;
+        }
+        at += info.Size as usize;
+    }
+    mask
+}
+
+/// Whether this process runs under Wine (its ntdll names its version).
+fn under_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: a module every process has loaded, and a name looked up in it.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+/// The affinity mask that keeps a thread on the fast cores where the
+/// selection of processor sets alone does not: under Wine, whose
+/// `SetThreadSelectedCpuSets` does nothing (a stub that says it succeeded,
+/// up to Wine 11.23 at least), while its `SetThreadAffinityMask` reaches
+/// `sched_setaffinity`. Only where the processor has two kinds of cores by
+/// class (Intel's performance and efficient cores, which Wine tells apart
+/// from `/sys/devices/cpu_core/cpus`); within what the process may use; none
+/// (0) on Windows, where the selection is kept as the preference it is, and
+/// with `VICTORY_PIN_FAST_CORES=0`.
+fn pin_mask(sets: &[(u32, u8, u8)], fast: &[u32]) -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    if fast_by_class(sets).is_empty()
+        || !under_wine()
+        || std::env::var_os("VICTORY_PIN_FAST_CORES").is_some_and(|v| v == "0")
+    {
+        return 0;
+    }
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: our own process; two words to fill in.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
+        return 0;
+    }
+    pin_within(mask_of_sets(fast), process)
+}
+
+/// `fast` within `allowed`: none if that leaves nothing, or nothing slow to
+/// keep away from.
+fn pin_within(fast: usize, allowed: usize) -> usize {
+    let pin = fast & allowed;
+    if pin == 0 || pin == allowed { 0 } else { pin }
+}
+
 /// The sets of the fastest class, if there are slower ones too.
 fn fast_by_class(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
@@ -185,15 +278,24 @@ fn fast_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
 /// the fast cores run at a time, while the slow ones stood idle. That fork's
 /// submit thread was found on a slow one in 1,529 looks of 24,021. (A
 /// selection of processors is a preference the scheduler keeps unless nothing
-/// of it is free.) The title's threads are not asked for.
+/// of it is free.) The title's threads are not asked for. Under Wine, which
+/// does not carry the selection out, the same processors are the thread's
+/// affinity ([`pin_mask`]): there it may run on nothing else.
 pub(crate) fn keep_on_fast_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadAffinityMask,
+        SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
     };
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize, usize)> = std::sync::OnceLock::new();
+    let (fast, of, pin) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_sets(&sets), sets.len())
+        let fast = fast_sets(&sets);
+        let pin = if fast.is_empty() {
+            0
+        } else {
+            pin_mask(&sets, &fast)
+        };
+        (fast, sets.len(), pin)
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
@@ -207,10 +309,17 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     }
     // SAFETY: a handle kept open, and the system's own set ids.
     unsafe { SetThreadSelectedCpuSets(thread, fast.as_ptr(), fast.len() as u32) };
+    // SAFETY: this thread's own pseudo-handle, and processors the process
+    // may use (`pin_mask`).
+    let pinned = *pin != 0 && unsafe { SetThreadAffinityMask(GetCurrentThread(), *pin) } != 0;
+    if *pin != 0 && !pinned {
+        tracing::warn!(what, mask = format_args!("{pin:#x}"), error = %std::io::Error::last_os_error(), "the thread could not be pinned to the fast cores");
+    }
     tracing::info!(
         what,
         fast = fast.len(),
         of,
+        pinned,
         "the thread is kept on the fast cores"
     );
 }
@@ -270,6 +379,34 @@ mod tests {
             .map(|i| (256 + i, if i < 4 { 64 * MB } else { 32 * MB }))
             .collect();
         assert!(fast_by_cache(&sets, &few).is_empty());
+    }
+
+    #[test]
+    fn a_pin_is_the_fast_processors_the_process_may_use() {
+        // i5-14400F under Wine: CPUs 0-11 the performance cores' threads,
+        // 12-15 the efficient cores.
+        assert_eq!(pin_within(0x0fff, 0xffff), 0x0fff);
+        // The process kept off some of them (taskset): the rest of them.
+        assert_eq!(pin_within(0x0fff, 0xf0ff), 0x00ff);
+        assert_eq!(pin_within(0x0fff, 0xf0f0), 0x00f0);
+        // Nothing fast it may use, or nothing slow it may: no pin.
+        assert_eq!(pin_within(0x0fff, 0xf000), 0);
+        assert_eq!(pin_within(0x0fff, 0x0fff), 0);
+        assert_eq!(pin_within(0x0fff, 0x00ff), 0);
+        assert_eq!(pin_within(0, 0xffff), 0);
+    }
+
+    #[test]
+    fn the_pin_mask_is_the_fast_sets_processors() {
+        let sets = cpu_sets();
+        let all: Vec<u32> = sets.iter().map(|s| s.0).collect();
+        // Every set of group 0 has a processor of its own.
+        assert_eq!(mask_of_sets(&all).count_ones() as usize, all.len().min(64));
+        assert_eq!(mask_of_sets(&[]), 0);
+        // A machine of one kind (or Windows) pins nothing.
+        if fast_by_class(&sets).is_empty() || !under_wine() {
+            assert_eq!(pin_mask(&sets, &fast_sets(&sets)), 0);
+        }
     }
 
     #[test]
